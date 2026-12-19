@@ -3,8 +3,9 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Callable
 import json
 from rich import print as rprint
+from openai import OpenAI
 
-from cli.config import RootConfig
+from cli.config import RootConfig, require_model
 from cli.env_utils import build_openai_client
 from retrieval.citations import extract_spans
 
@@ -16,8 +17,11 @@ def synthesize_openai_file_search(
     query: str,
     vector_store_id: str,
     history: Optional[List[Message]] = None,
+    *,
+    client: OpenAI | None = None,
 ) -> Dict[str, Any]:
-    client = build_openai_client(cfg)
+    model = require_model(cfg.synthesis.model, "synthesis.model")
+    client = client or build_openai_client(cfg)
 
     # If ranking options are specified, use Retrieval API search first
     ranking = getattr(cfg.vector_store.openai_file_search, "ranking_options", None)
@@ -61,7 +65,7 @@ def synthesize_openai_file_search(
             fid = getattr(item, "file_id", "")
             name = id_to_name.get(fid, fid)
             ctx_chunks.append({"doc_id": name, "text": combined, "score": item.score})
-        return synthesize_with_context(cfg, query, ctx_chunks, history=history)
+        return synthesize_with_context(cfg, query, ctx_chunks, history=history, client=client)
 
     # Default path: Stateless Responses API with file_search tool and explicit message history
     tools = [{"type": "file_search", "vector_store_ids": [vector_store_id]}]
@@ -75,7 +79,7 @@ def synthesize_openai_file_search(
     messages.append({"role": "user", "content": query})
 
     kwargs: Dict[str, Any] = {
-        "model": cfg.synthesis.model,
+        "model": model,
         "reasoning": {"effort": cfg.synthesis.reasoning_effort},
         "input": messages,
         "tools": tools,
@@ -149,8 +153,11 @@ def synthesize_with_context(
     query: str,
     context_chunks: List[Dict[str, Any]],
     history: Optional[List[Message]] = None,
+    *,
+    client: OpenAI | None = None,
 ) -> Dict[str, Any]:
-    client = build_openai_client(cfg)
+    model = require_model(cfg.synthesis.model, "synthesis.model")
+    client = client or build_openai_client(cfg)
     context_text = "\n\n".join(
         [
             f"[{i+1}] (doc:{c['doc_id']}) {c['text']}"
@@ -170,7 +177,7 @@ def synthesize_with_context(
     messages.append({"role": "user", "content": query})
 
     kwargs: Dict[str, Any] = {
-        "model": cfg.synthesis.model,
+        "model": model,
         "reasoning": {"effort": cfg.synthesis.reasoning_effort},
         "input": messages,
         "store": False,
@@ -214,6 +221,8 @@ def chat_with_tools(
     tools: List[Dict[str, Any]],
     tool_handlers: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]],
     developer_instructions: Optional[str] = None,
+    *,
+    client: OpenAI | None = None,
 ) -> Dict[str, Any]:
     """Stateless Responses API tool loop per OpenAI docs.
 
@@ -221,7 +230,8 @@ def chat_with_tools(
     executes handlers, appends function_call_output items, and re-calls create
     until the model returns a normal assistant message.
     """
-    client = build_openai_client(cfg)
+    model = require_model(cfg.synthesis.model, "synthesis.model")
+    client = client or build_openai_client(cfg)
     dev_text = developer_instructions or cfg.synthesis.system_prompt
     input_list: List[Any] = [{"role": "developer", "content": dev_text}]
     if history:
@@ -242,7 +252,7 @@ def chat_with_tools(
     max_iters = 6
     for _ in range(max_iters):
         resp = client.responses.create(
-            model=cfg.synthesis.model,
+            model=model,
             reasoning={"effort": cfg.synthesis.reasoning_effort},
             input=input_list,
             tools=tools,

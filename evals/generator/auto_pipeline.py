@@ -6,8 +6,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Tuple, cast
 
 from rich import print as rprint
+from openai import OpenAI
 
-from cli.config import RootConfig
+from cli.config import RootConfig, require_model
+from cli.env_utils import build_openai_client
+from models.batch import run_model_batch
 from evals.datasets.schema import EvalItem, EvalRow, write_jsonl
 from evals.generator.canonicalize import canonicalize_answer
 from evals.generator.candidates import make_context_candidates
@@ -26,7 +29,9 @@ class AutoGenSummary:
     dataset_path: str
 
 
-def _quality_gate(rows: List[Dict[str, Any]], cfg: RootConfig) -> List[Dict[str, Any]]:
+def _quality_gate(
+    rows: List[Dict[str, Any]], cfg: RootConfig, client: OpenAI | None = None
+) -> List[Dict[str, Any]]:
     """Apply lightweight quality gates: self-consistency and answerability.
 
     For v1 we do:
@@ -54,8 +59,8 @@ def _quality_gate(rows: List[Dict[str, Any]], cfg: RootConfig) -> List[Dict[str,
 
     regen_map: Dict[str, str] = {}
     if todo:
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-
+        require_model(cfg.synthesis.model, "synthesis.model")
+        client = client or build_openai_client(cfg)
         workers = min(
             len(todo), max(1, int(getattr(cfg.evals.auto, "qgen_workers", 4)))
         )
@@ -63,21 +68,18 @@ def _quality_gate(rows: List[Dict[str, Any]], cfg: RootConfig) -> List[Dict[str,
             f"[cyan]Quality gate[/cyan]: regen {len(todo)} citations with workers={workers}"
         )
 
-        def _task(args: Tuple[str, str]) -> Tuple[str, str]:
-            cit, diff = args
-            row = generate_one(cfg, {"text": cit}, diff)
+        def _task(index: int) -> Tuple[str, str]:
+            cit, diff = todo[index]
+            row = generate_one(
+                cfg, {"text": cit}, diff, client=client, fail_on_api_error=index == 0
+            )
             ans = canonicalize_answer(row["correct_answer"]) if row else ""
             return (cit, ans)
 
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            futs = {ex.submit(_task, t): t for t in todo}
-            done = 0
-            for fut in as_completed(futs):
-                cit, ans = fut.result()
-                regen_map[cit] = ans
-                done += 1
-                if done % 10 == 0 or done == len(todo):
-                    rprint(f"[dim]quality regen progress[/dim]: {done}/{len(todo)}")
+        for done, (cit, ans) in enumerate(run_model_batch(_task, len(todo), workers=workers), 1):
+            regen_map[cit] = ans
+            if done % 10 == 0 or done == len(todo):
+                rprint(f"[dim]quality regen progress[/dim]: {done}/{len(todo)}")
 
     for cit_text, group in by_cit.items():
         regen_ans = regen_map.get(cit_text)
@@ -128,8 +130,6 @@ def auto_generate_dataset(cfg: RootConfig) -> Tuple[AutoGenSummary, List[EvalRow
 
     # 3) QGen
     # QGen: parallel tasks
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-
     gen_rows: List[Dict[str, Any]] = []
     # target: slightly oversample to allow quality gating and sampling
     q_per_ctx = max(1, int(getattr(cfg.evals.auto, "questions_per_context", 3)))
@@ -138,30 +138,31 @@ def auto_generate_dataset(cfg: RootConfig) -> Tuple[AutoGenSummary, List[EvalRow
         int(max(1, (cfg.evals.auto.items_target * 2) // q_per_ctx)),
     )
     tasks: List[Dict[str, Any]] = cands[:max_contexts]
+    client = None
+    if tasks:
+        require_model(cfg.synthesis.model, "synthesis.model")
+        client = build_openai_client(cfg)
     workers = max(1, int(getattr(cfg.evals.auto, "qgen_workers", 8)))
     rprint(
         f"[cyan]QGen[/cyan]: contexts={len(tasks)} workers={workers} q_per_ctx={q_per_ctx}"
     )
 
-    def _qtask(ctx: Dict[str, Any]) -> List[Dict[str, Any]]:
-        return generate_many_from_context(cfg, ctx, n_questions=q_per_ctx)
+    def _qtask(index: int) -> List[Dict[str, Any]]:
+        return generate_many_from_context(
+            cfg, tasks[index], n_questions=q_per_ctx, client=client, fail_on_api_error=index == 0
+        )
 
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        futs = {ex.submit(_qtask, ctx): ctx for ctx in tasks}
-        done = 0
-        for fut in as_completed(futs):
-            rows = fut.result() or []
-            if rows:
-                gen_rows.extend(rows)
-            done += 1
-            if done % 5 == 0 or done == len(tasks):
-                rprint(
-                    f"[dim]QGen progress[/dim]: {done}/{len(tasks)} → total_items={len(gen_rows)}"
-                )
+    for done, rows in enumerate(run_model_batch(_qtask, len(tasks), workers=workers), 1):
+        if rows:
+            gen_rows.extend(rows)
+        if done % 5 == 0 or done == len(tasks):
+            rprint(
+                f"[dim]QGen progress[/dim]: {done}/{len(tasks)} → total_items={len(gen_rows)}"
+            )
     rprint(f"[cyan]Generated[/cyan]: {len(gen_rows)} items from {len(tasks)} contexts")
 
     # 4) Quality gates
-    filtered = _quality_gate(gen_rows, cfg)
+    filtered = _quality_gate(gen_rows, cfg, client)
     rprint(f"[cyan]After quality gates[/cyan]: {len(filtered)}")
 
     # 5) Sampling

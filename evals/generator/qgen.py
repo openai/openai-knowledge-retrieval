@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from cli.config import RootConfig
+from openai import APIError
+
+from cli.config import RootConfig, require_model
 from prompts.loader import load_prompt
 from cli.env_utils import build_openai_client
 
@@ -76,9 +78,11 @@ def generate_one(
     span: Dict[str, Any],
     difficulty: str = "easy",
     client: Optional[Any] = None,
+    fail_on_api_error: bool = True,
 ) -> Optional[Dict[str, Any]]:
+    model = require_model(cfg.synthesis.model, "synthesis.model")
+    client = client or build_openai_client(cfg)
     try:
-        client = client or build_openai_client(cfg)
         payload = {
             "span": span.get("text", ""),
             "hint_tags": span.get("tags", []),
@@ -86,12 +90,12 @@ def generate_one(
         }
 
         kwargs = {
-            "model": cfg.synthesis.model,
+            "model": model,
             "input": [
                 {"role": "developer", "content": SYS_PROMPT},
                 {"role": "user", "content": str(payload)},
             ],
-            "reasoning": {"effort": "minimal"},
+            "reasoning": {"effort": cfg.evals.auto.quality_regen_effort},
             "store": False,
         }
 
@@ -154,7 +158,9 @@ def generate_one(
             "difficulty": data.get("difficulty", difficulty),
             "tags": span.get("tags", []),
         }
-    except Exception:
+    except Exception as exc:
+        if fail_on_api_error and isinstance(exc, APIError):
+            raise
         return None
 
 
@@ -164,14 +170,16 @@ def generate_many_from_context(
     n_questions: int = 3,
     style_hints: Optional[List[str]] = None,
     client: Optional[Any] = None,
+    fail_on_api_error: bool = True,
 ) -> List[Dict[str, Any]]:
     """Generate multiple diverse questions from a larger context block.
 
     Returns a list of rows compatible with downstream schema, using the full
     context as the citation_text to ensure the answer is recoverable.
     """
+    model = require_model(cfg.synthesis.model, "synthesis.model")
+    client = client or build_openai_client(cfg)
     try:
-        client = client or build_openai_client(cfg)
         payload = {
             "context": context.get("text", ""),
             "request": {
@@ -188,7 +196,7 @@ def generate_many_from_context(
             },
         }
         kwargs = {
-            "model": cfg.synthesis.model,
+            "model": model,
             "input": [
                 {"role": "developer", "content": SYS_PROMPT_CONTEXT},
                 {"role": "user", "content": __import__("json").dumps(payload)},
@@ -269,7 +277,9 @@ def generate_many_from_context(
                 }
             )
         return rows
-    except Exception:
+    except Exception as exc:
+        if fail_on_api_error and isinstance(exc, APIError):
+            raise
         return []
 
 
@@ -283,8 +293,8 @@ def generate_questions(
     Returns list of dicts matching the QGen schema.
     """
     out: List[Dict[str, Any]] = []
-    for sp in spans:
-        row = generate_one(cfg, sp, difficulty)
+    for index, sp in enumerate(spans):
+        row = generate_one(cfg, sp, difficulty, fail_on_api_error=index == 0)
         if row:
             out.append(row)
     return out

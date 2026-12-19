@@ -2,17 +2,16 @@ from __future__ import annotations
 
 import os
 from contextvars import ContextVar, Token
-from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from agents import Agent, ModelSettings, FileSearchTool, function_tool
+from agents import Agent, FileSearchTool, ModelSettings, OpenAIResponsesModel, function_tool
 from chatkit.agents import AgentContext
-from cli.config import load_config
-from openai import OpenAI
+from cli.config import RootConfig, require_model
+from cli.env_utils import build_openai_client
+from openai import AsyncOpenAI, OpenAI
+from openai.types.shared import Reasoning
 from retrieval.pipeline import retrieve_custom_chunks
 from stores.base import make_store_from_config
-
-client = OpenAI()
 
 # Cache the last chunks retrieved for each thread so the backend can derive
 # citations once the assistant responds.
@@ -28,14 +27,6 @@ with open(
     encoding="utf-8",
 ) as f:
     KNOWLEDGE_ASSISTANT_INSTRUCTIONS = f.read().strip()
-
-
-def _resolve_cfg_path() -> str:
-    cfg_path = os.getenv("RAG_CONFIG") or "configs/default.openai.yaml"
-    if os.path.isabs(cfg_path):
-        return cfg_path
-    project_root = Path(__file__).resolve().parents[3]
-    return str((project_root / cfg_path).resolve())
 
 
 def record_retrieved_chunks(
@@ -64,9 +55,7 @@ def reset_current_thread(token: Token[Optional[str]]) -> None:
     _THREAD_ID_CTX.reset(token)
 
 
-def _build_tools() -> List[Any]:
-    cfg_path = _resolve_cfg_path()
-    cfg = load_config(cfg_path)
+def _build_tools(cfg: RootConfig, client: OpenAI) -> List[Any]:
     backend = getattr(getattr(cfg, "vector_store", None), "backend", None)
     if backend == "openai_file_search":
         vector_store_id = os.getenv("VECTOR_STORE_ID")
@@ -114,14 +103,21 @@ def _build_tools() -> List[Any]:
 
     return []
 
-model_settings = ModelSettings(
-    reasoning_effort="minimal",
-)
 
-assistant_agent = Agent[AgentContext](
-    model="gpt-5-mini",
-    model_settings=model_settings,
-    name="Knowledge Retrieval",
-    instructions=KNOWLEDGE_ASSISTANT_INSTRUCTIONS,
-    tools=_build_tools(),
-)
+def build_agent(cfg: RootConfig) -> Agent[AgentContext]:
+    """Bind web chat and its retrieval tools to the job's configuration."""
+    model = require_model(cfg.synthesis.model, "synthesis.model")
+    client = build_openai_client(cfg)
+    async_client = AsyncOpenAI(
+        api_key=client.api_key,
+        base_url=str(client.base_url),
+        organization=client.organization,
+        project=client.project,
+    )
+    return Agent[AgentContext](
+        model=OpenAIResponsesModel(model, async_client),
+        model_settings=ModelSettings(reasoning=Reasoning(effort=cfg.synthesis.reasoning_effort)),
+        name="Knowledge Retrieval",
+        instructions=KNOWLEDGE_ASSISTANT_INSTRUCTIONS,
+        tools=_build_tools(cfg, client),
+    )

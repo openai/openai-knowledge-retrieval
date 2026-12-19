@@ -4,7 +4,7 @@
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.111+-009688.svg)
 ![MIT License](https://img.shields.io/badge/license-MIT-green.svg)
 
-Config-first RAG starter kit that pairs OpenAI File Search, Chatkit, and Evals with a
+Config-first RAG starter kit that pairs OpenAI File Search and ChatKit with a
 pluggable ingestion, retrieval, and evaluation toolkit.
 
 ![Knowledge retrieval UI preview](docs/ui-preview.svg)
@@ -24,7 +24,8 @@ cp .env.example .env
 echo "OPENAI_API_KEY=sk-..." >> .env
 
 # 3. Update configuration
-# Edit the configuration in configs/default.openai.yaml to point to your documents.
+# Set data.paths and synthesis.model in configs/default.openai.yaml.
+# For make eval, also set evals.judge.model. See "Choose models" below.
 
 # 4. Ingest corpus
 make ingest
@@ -37,7 +38,7 @@ make run-app-frontend
 
 # 7. Open <http://localhost:5172> to chat with the assistant. All answers are grounded with citations that link back to the ingested documents.
 
-# 8. Evals: Generate synthetic data for evaluation and upload to OpenAI Evals
+# 8. Generate questions and grade the answers locally
 make eval
 ```
 
@@ -49,7 +50,7 @@ make eval
 - **Typed pipelines** – ingestion, retrieval, and synthesis flows built with Pydantic models and
   Typer/FastAPI services.
 - **ChatKit UI** – Leverage Chatkit components for interacting with the knowledge base.
-- **Evaluation harness** – Generate synthetic data and run evals with OpenAI Evals or local grading.
+- **Evaluation harness** – Generate synthetic data and grade answers locally using the Responses API.
 
 ## Repository Structure
 
@@ -71,7 +72,7 @@ To do a more custom implementation beyond the quickstart, you can follow the ste
 
 - Python 3.10 or later
 - Node.js 18.18 or later (for the optional web UI)
-- An OpenAI API key (`OPENAI_API_KEY`) with access to File Search and Evals
+- An OpenAI API key (`OPENAI_API_KEY`) with access to the selected models and tools
 
 ### 2. Install backend dependencies
 
@@ -103,7 +104,40 @@ rag init --template openai > configs/my.openai.yaml
 Templates include `openai` and `custom-qdrant`, along with different options for chunking data. Adjust `data.paths` to point at the documents you
 want to ingest. Example datasets live in `data/example_data/`.
 
-Add your config to the `RAG_CONFIG` environment variable.
+Set `RAG_CONFIG=configs/my.openai.yaml` in `.env` to use this file in the web app.
+For CLI commands, pass `--config configs/my.openai.yaml`. The `make ingest`, `make chat`
+and `make eval` shortcuts always use `configs/default.openai.yaml`.
+
+#### Choose models
+
+Find your old ID and its listed replacement in the [retirement schedule](https://developers.openai.com/api/docs/deprecations).
+Check [model access](https://developers.openai.com/api/docs/guides/rate-limits#model-availability),
+API support and [pricing](https://developers.openai.com/api/docs/pricing) before changing the YAML.
+Enter the exact model IDs for the jobs you run.
+
+| Setting | When you need it |
+| --- | --- |
+| `synthesis.model` | Chat, including the web app, and question generation. Check Responses, reasoning effort, tools and structured outputs. |
+| `evals.judge.model` | Local evaluation. Each grader with its own `model` overrides this setting. Old YAML files can still contain retired overrides. |
+| `query.expansion.model` and `query.hyde.model` | Each enabled custom retrieval stage. Check the configured reasoning effort and structured outputs. |
+| `query.rerank.model` | Custom reranking. The response must include token log probabilities for both Yes and No. |
+
+When upgrading an old config, review these settings before you run it.
+
+- Web chat now uses your chosen synthesis model, effort and credentials. Its cost and output can change.
+- Some replacements reject `minimal` reasoning. For those models, test `low` for expansion, HyDE and
+  `evals.auto.quality_regen_effort`. Older files keep `minimal` for quality checks unless you change it.
+- Check the [parameter requirements](https://developers.openai.com/api/docs/guides/deployment-checklist)
+  before choosing a reranker. If the model supports log probabilities only with reasoning off,
+  set `query.rerank.reasoning_effort` to `"none"`. Other values leave effort unspecified as before.
+  A candidate must return both Yes and No in the top five tokens. If it cannot, choose a compatible
+  model or explicitly disable reranking.
+
+Ingestion does not require these model choices. Test one representative request with the
+job's key, organization, project and settings. Check the answer and citations before
+running the full dataset. The app never substitutes another model. Each batch runs its
+first item with the same client as the workers and reuses the result. An API error on
+that item stops the batch. Access can change later.
 
 ### 5. (Optional) Spin up your qdrant vector store in docker
 
@@ -149,8 +183,8 @@ The UI runs at <http://localhost:5172> by default and communicates with the back
 rag eval --config configs/my.openai.yaml
 ```
 
-The harness can either use an existing dataset (`evals.mode: user`) or synthesize one (`evals.mode: auto`)
-When `evals.openai_evals.enabled: true`, results are mirrored to the OpenAI Evals dashboard.
+The harness can use an existing dataset (`evals.mode: user`) or synthesize one (`evals.mode: auto`).
+It saves the local reports in `evals/reports/`.
 
 ## Configuration & Customization
 
@@ -230,7 +264,7 @@ change the guidance without touching code.
 
 Under `synthesis` you can set:
 
-- `model` – Response model (e.g., `gpt-4o-mini`, `o4-mini-high`, etc.).
+- `model` – The Responses model you [chose](#choose-models).
 - `system_prompt` – Inline string or a path to a prompt file (default lives at
   `prompts/system/assistant.md`).
 - `structured_outputs` – Enable schema-based responses.
@@ -238,8 +272,10 @@ Under `synthesis` you can set:
 
 ### Environment fallbacks
 
-Use the `env` block to specify default values for credentials such as `OPENAI_API_KEY`,
-`OPENAI_PROJECT_ID`, `VECTOR_STORE_ID`, etc. Actual environment variables override these when set.
+The chat and evaluation clients use the key, organization and project from the
+YAML `env` block. Keep the template's environment variable references to read
+those values from `.env` or the shell. Values in `.env` take precedence over the shell.
+Do not commit credentials.
 
 ## Frontend UI
 
@@ -253,9 +289,7 @@ npm run lint     # eslint + typescript checks
 ```
 
 
-## Evaluations & OpenAI Evals
-
-The evaluation harness supports both local grading and hosted OpenAI Evals.
+## Evaluations
 
 ### Auto-generated datasets
 
@@ -279,15 +313,14 @@ Switch to `evals.mode: user` and provide `evals.dataset_path`. Each JSONL record
 
 See `evals/datasets/schema.py` for the full schema; the CLI validates these fields before each run and canonicalizes answers internally for consistent scoring.
 
-### Mirroring to OpenAI Evals
+### Older evaluation configs
 
-Keep `evals.openai_evals.enabled: true` to sync local runs to the hosted platform. Configure:
-
-- `graders` – choose groundedness, relevance, or custom rubrics.
-- `run_name` – friendly label for dashboards.
-- `organization_id` / `project_id` – override defaults when needed.
-
-Results are printed locally and reports are written to `evals/reports/` (Markdown, HTML, and any OpenAI Evals link stubs).
+The [public Evals API shut down](https://developers.openai.com/api/docs/deprecations#2026-06-03-evals-platform)
+on November 30, 2026. Set `evals.openai_evals.enabled` to `false` in old files.
+Local grading still uses `evals.openai_evals.graders`. The harness skips the old
+public upload and keeps your local reports. See the [evaluation guide](https://developers.openai.com/api/docs/guides/evals)
+for alternatives. A custom API URL with hosted evaluations enabled still sends the legacy
+`o3-mini` run. Check that endpoint before enabling it. A proxy for the public API has the same shutdown.
 
 ## Contributing
 

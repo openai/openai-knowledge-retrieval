@@ -5,16 +5,18 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List
 
+from openai import OpenAI
 from rich import print as rprint
 
-from cli.config import RootConfig
+from cli.config import RootConfig, require_model
+from cli.env_utils import build_openai_client
 from evals.datasets.schema import load_and_validate_jsonl
 from evals.generator.canonicalize import canonicalize_answer
 from evals.graders.schema import JudgeDecision
 from evals.graders.judge_prompts import SINGLE_RUBRIC_QA_GROUNDED
 from evals.graders.runner import GraderResult, run_config_graders, summarize_graders
 from retrieval.pipeline import answer_query
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from models.batch import run_model_batch
 
 
 def _heuristic_judge(
@@ -35,11 +37,8 @@ def _heuristic_judge(
 
 
 def _llm_judge(
-    cfg: RootConfig, model_answer: str, correct_answer: str, citation_text: str
+    cfg: RootConfig, client: OpenAI, model_answer: str, correct_answer: str, citation_text: str
 ) -> JudgeDecision:
-    from cli.env_utils import build_openai_client
-
-    client = build_openai_client(cfg)
     prompt = SINGLE_RUBRIC_QA_GROUNDED
     payload = {
         "question": "",
@@ -48,7 +47,7 @@ def _llm_judge(
         "citation_text": citation_text,
     }
     resp = client.responses.create(
-        model=cfg.evals.judge.model,
+        model=require_model(cfg.evals.judge.model, "evals.judge.model"),
         input=[
             {"role": "system", "content": prompt},
             {"role": "user", "content": json.dumps(payload)},
@@ -77,14 +76,16 @@ def _normalize_score(gr: GraderResult) -> float | None:
 
 
 def _apply_config_graders(
-  cfg: RootConfig, ex_item, answer_text: str, base_decision: JudgeDecision
+    cfg: RootConfig, client: OpenAI, ex_item: Dict[str, Any], answer_text: str,
+    base_decision: JudgeDecision, fail_on_api_error: bool,
 ) -> tuple[JudgeDecision, List[Dict[str, Any]]]:
-    graders = run_config_graders(cfg, item=ex_item, answer_text=answer_text)
+    graders = run_config_graders(
+        cfg, client=client, item=ex_item, answer_text=answer_text, fail_on_api_error=fail_on_api_error
+    )
     if not graders:
         return base_decision, []
 
-    graded_with_scores = [g for g in graders if g.score is not None]
-    overall_pass = bool(graded_with_scores) and all(g.passed for g in graded_with_scores)
+    overall_pass = all(g.passed for g in graders)
 
     decision = base_decision
     decision.decision = "pass" if overall_pass else "fail"
@@ -104,6 +105,17 @@ def _apply_config_graders(
     return decision, [g.to_dict() for g in graders]
 
 
+def validate_eval_models(cfg: RootConfig) -> None:
+    require_model(cfg.synthesis.model, "synthesis.model")
+    for index in range(len(cfg.evals.openai_evals.graders)):
+        cfg.evals.grader_model(index)
+    # An explicitly empty judge and no graders selects the existing heuristic.
+    if not cfg.evals.openai_evals.graders and (
+        cfg.evals.judge.model or "model" not in cfg.evals.judge.model_fields_set
+    ):
+        require_model(cfg.evals.judge.model, "evals.judge.model")
+
+
 def run_local_judge(cfg: RootConfig, dataset_path: str | Path, config_path: str | None = None) -> Dict[str, Any]:
     rows = load_and_validate_jsonl(dataset_path)
     # Main loop: use app pipeline to answer then judge locally
@@ -111,13 +123,17 @@ def run_local_judge(cfg: RootConfig, dataset_path: str | Path, config_path: str 
     t0 = time.time()
     from stores.base import make_store_from_config
 
+    if rows:
+        validate_eval_models(cfg)
+
     store = make_store_from_config(cfg)
 
-    def process_example(ex):
+    def process_example(index: int) -> Dict[str, Any]:
+        ex = rows[index]
         q = ex.item.question
         rprint(f"[cyan]Evaluating[/cyan]: {q[:60]}...")
         t_q = time.time()
-        out = answer_query(store=store, cfg=cfg, query=q)
+        out = answer_query(store=store, cfg=cfg, query=q, client=client)
         latency_ms = int((time.time() - t_q) * 1000)
         answer_text = ""
         if isinstance(out, dict):
@@ -127,13 +143,15 @@ def run_local_judge(cfg: RootConfig, dataset_path: str | Path, config_path: str 
         grader_payload = {}
         if cfg.evals.judge.model and not cfg.evals.openai_evals.graders:
             decision = _llm_judge(
-                cfg, answer_text, ex.item.correct_answer, ex.item.citation_text
+                cfg, client, answer_text, ex.item.correct_answer, ex.item.citation_text
             )
         enriched_decision, graders = _apply_config_graders(
             cfg=cfg,
+            client=client,
             ex_item=ex.item.model_dump(),
             answer_text=answer_text,
             base_decision=decision,
+            fail_on_api_error=index == 0,
         )
         grader_payload = {"graders": graders}
         return {
@@ -145,11 +163,9 @@ def run_local_judge(cfg: RootConfig, dataset_path: str | Path, config_path: str 
             "grader_payload": grader_payload,
         }
 
-    with ThreadPoolExecutor() as executor:
-        future_to_ex = {executor.submit(process_example, ex): ex for ex in rows}
-        for future in as_completed(future_to_ex):
-            result = future.result()
-            results.append(result)
+    if rows:
+        with build_openai_client(cfg) as client:
+            results.extend(run_model_batch(process_example, len(rows)))
 
     total_ms = int((time.time() - t0) * 1000)
     pass_rate = sum(1 for r in results if r["judge"]["decision"] == "pass") / max(

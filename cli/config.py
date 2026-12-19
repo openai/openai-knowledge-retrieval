@@ -156,11 +156,24 @@ class VectorStoreConfig(BaseModel):
         return self
 
 
+MIGRATION_GUIDE = "https://developers.openai.com/api/docs/deprecations#migration-guidance"
+
+
+def require_model(model: object, setting: str) -> str:
+    """Require an explicit choice when a job uses this setting."""
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError(
+            f"Set {setting} to a model your project can use. "
+            f"Review replacements at {MIGRATION_GUIDE}"
+        )
+    return model.strip()
+
+
 class RerankConfig(BaseModel):
     enabled: bool = True
     prompt_path: str = "rerank/cross_encoder.md"
-    model: str = "gpt-5-nano"
-    reasoning_effort: Literal["minimal", "low", "medium", "high"] = "minimal"
+    model: str = ""
+    reasoning_effort: Literal["none", "minimal", "low", "medium", "high"] = "minimal"
     max_candidates: int = 24
     score_threshold: float = 0.0
 
@@ -173,7 +186,7 @@ class SimilarityFilterConfig(BaseModel):
 class ExpansionConfig(BaseModel):
     enabled: bool = False
     prompt_path: str = "expansion/query_expansion.md"
-    model: str = "gpt-5-mini"
+    model: str = ""
     reasoning_effort: Literal["minimal", "low", "medium", "high"] = "minimal"
     variants: int = 3
     style: List[Literal["keywords", "paraphrase", "antonyms"]] = Field(
@@ -184,7 +197,7 @@ class ExpansionConfig(BaseModel):
 class HydeConfig(BaseModel):
     enabled: bool = False
     prompt_path: str = "expansion/hyde.md"
-    model: str = "gpt-5-mini"
+    model: str = ""
     reasoning_effort: Literal["minimal", "low", "medium", "high"] = "minimal"
 
 
@@ -223,7 +236,7 @@ def _default_system_prompt() -> str:
 
 
 class SynthesisConfig(BaseModel):
-    model: str = "gpt-5"
+    model: str = ""
     system_prompt: str = Field(default_factory=_default_system_prompt)
     structured_outputs: bool = True
     reasoning_effort: Literal["low", "medium", "high"] = "low"
@@ -235,7 +248,7 @@ class AppConfig(BaseModel):
 
 
 class JudgeConfig(BaseModel):
-    model: str = "gpt-5-mini"
+    model: str = ""
     style: Literal["single", "pairwise"] = "single"
     rubric: Literal["qa_grounded"] = "qa_grounded"
     structured_outputs: bool = True
@@ -247,7 +260,7 @@ class ThresholdsConfig(BaseModel):
 
 
 class OpenAIEvalsConfig(BaseModel):
-    enabled: bool = True
+    enabled: bool = False
     name_prefix: str = "RAG QA"
     graders: List[Dict[str, Any]] = Field(default_factory=default_openai_evals_graders)
 
@@ -282,6 +295,7 @@ class AutoEvalsConfig(BaseModel):
         None  # number of docs/chunks to scan; default derives from items_target
     )
     qgen_workers: int = 8  # parallel threads for question generation
+    quality_regen_effort: Literal["minimal", "low", "medium", "high"] = "minimal"
     quality_regen_limit: int = 100  # cap on LLM self-consistency regen checks
     # Context/question controls
     questions_per_context: int = 3
@@ -323,12 +337,17 @@ class EvalsConfig(BaseModel):
     )
     ablations: Dict[str, Any] = Field(default_factory=dict)
 
+    def grader_model(self, index: int) -> str:
+        """Prefer the explicit grader override over the shared judge model."""
+        grader = self.openai_evals.graders[index]
+        if "model" in grader:
+            return require_model(grader["model"], f"evals.openai_evals.graders[{index}].model")
+        return require_model(self.judge.model, "evals.judge.model")
+
     @model_validator(mode="after")
     def _coerce_legacy(self) -> "EvalsConfig":
         # If legacy judge_model is provided, map to judge.model
-        if self.judge_model and (
-            not self.judge or self.judge.model == JudgeConfig().model
-        ):
+        if self.judge_model and "model" not in self.judge.model_fields_set:
             self.judge.model = self.judge_model
         return self
 

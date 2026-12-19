@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-from typing import Callable, List, Literal, Sequence
+from typing import List, Literal, Sequence
 
 from pydantic import BaseModel
 from openai import OpenAI
 from prompts.loader import load_prompt
-from cli.config import ExpansionConfig, HydeConfig
+from cli.config import ExpansionConfig, HydeConfig, require_model
 
 from rich import print as rprint
 
@@ -26,7 +26,7 @@ def _call_llm(
     messages = []
     messages.append({"role": "developer", "content": developer_prompt})
     messages.append({"role": "user", "content": user_prompt})
-    
+
     output = client.responses.parse(
         model=model,
         reasoning={"effort": reasoning_effort},
@@ -54,11 +54,11 @@ def expand_queries(
         variant_count=config.variants,
         styles=styles_text,
     )
-    
+
     user_prompt = base_query
     llm_items = _call_llm(
         openai_client,
-        model=config.model,
+        model=require_model(config.model, "query.expansion.model"),
         reasoning_effort=config.reasoning_effort,
         user_prompt=user_prompt,
         developer_prompt=developer_prompt,
@@ -68,7 +68,7 @@ def expand_queries(
     rprint("[dim]Expansion variants:[/dim]")
     for variant in llm_items:
         rprint(f"  • {variant}")
-    
+
     return llm_items
 
 
@@ -81,11 +81,11 @@ def generate_hyde_documents(
     if not config.enabled or not openai_client:
         return []
     developer_prompt = load_prompt(config.prompt_path)
-    
+
     user_prompt = base_query
     hyde_items = _call_llm(
         openai_client,
-        model=config.model,
+        model=require_model(config.model, "query.hyde.model"),
         reasoning_effort=config.reasoning_effort,
         user_prompt=user_prompt,
         developer_prompt=developer_prompt,
@@ -98,5 +98,5 @@ def generate_hyde_documents(
         if len(preview) > 240:
             preview = preview[:237] + "..."
         rprint(f"  • {preview}")
-    
+
     return hyde_items

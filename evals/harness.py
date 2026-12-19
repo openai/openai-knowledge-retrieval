@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import time
 from typing import Any, Dict, List
 
 from rich import print as rprint
@@ -11,10 +10,8 @@ from evals.datasets.schema import load_and_validate_jsonl
 from evals.metrics.qa import em_f1
 from evals.reporters import write_markdown_report
 from evals.reporters.html import write_html_report
-from evals.runners.local_judge import run_local_judge
+from evals.runners.local_judge import run_local_judge, validate_eval_models
 from evals.runners.openai_evals import run_openai_evals
-from retrieval.pipeline import answer_query
-from stores.base import make_store_from_config
 
 
 def _write_openai_report_link(project: str, report_url: str) -> str:
@@ -42,31 +39,24 @@ def run_evals(cfg: RootConfig, run_ablations: bool = False, config_path: str | N
         )
         # Also compute simple EM/F1 to keep existing MD reporter compatible
         rows = load_and_validate_jsonl(cfg.evals.dataset_path)
-        store = make_store_from_config(cfg)
         md_rows: List[Dict[str, Any]] = []
-        t0 = time.time()
-        for ex in rows:
-            t_q = time.time()
-            out = answer_query(store, cfg, ex.item.question)
-            t_ms = int((time.time() - t_q) * 1000)
-            ans = out.get("answer_text") if isinstance(out, dict) else str(out)
+        for ex, result in zip(rows, local_summary["rows"], strict=True):
+            ans = result["answer"]
             em, f1 = em_f1(ans or "", ex.item.correct_answer or "")
             md_rows.append(
                 {
                     "id": ex.item.id or "",
-                    "latency_ms": t_ms,
+                    "latency_ms": result["latency_ms"],
                     "em": em,
                     "f1": f1,
                     "answer": ans,
                 }
             )
-        total_ms = int((time.time() - t0) * 1000)
         md_report = {
             "project": cfg.project,
             "num_examples": len(rows),
-            "total_ms": total_ms,
-            "avg_latency_ms": sum(r["latency_ms"] for r in md_rows)
-            / max(1, len(md_rows)),
+            "total_ms": local_summary["total_ms"],
+            "avg_latency_ms": local_summary["avg_latency_ms"],
             "avg_em": sum(r["em"] for r in md_rows) / max(1, len(md_rows)),
             "avg_f1": sum(r["f1"] for r in md_rows) / max(1, len(md_rows)),
             "rows": md_rows,
@@ -78,26 +68,12 @@ def run_evals(cfg: RootConfig, run_ablations: bool = False, config_path: str | N
         write_html_report(local_summary, html_path)
         rprint(f"[cyan]Wrote reports[/cyan]: {md_path} and {html_path}")
 
-        #   2) OpenAI Evals (optional)
-        if getattr(cfg.evals.openai_evals, "enabled", True):
-            # OpenAI Evals
-            link = run_openai_evals(cfg, cfg.evals.dataset_path)
-            if link.get("skipped"):
-                rprint(
-                    "[yellow]Skipped OpenAI Evals mirror[/yellow]: "
-                    "backend does not expose an OpenAI vector store."
-                )
-            else:
-                link_url = link.get("portal_url") or link.get("report_url", "")
-                link_path = _write_openai_report_link(cfg.project, link_url)
-                rprint(
-                    f"[cyan]OpenAI Evals link[/cyan]: {link_url} (saved at {link_path})"
-                )
-            return
+        dataset_path = cfg.evals.dataset_path
 
     elif mode == "auto":
         from evals.generator.auto_pipeline import auto_generate_dataset
 
+        validate_eval_models(cfg)
         rprint("[cyan]Starting auto-generation pipeline...[/cyan]")
         summary, rows = auto_generate_dataset(cfg)
         # Guard: if no rows were generated, stop with actionable guidance instead of failing later
@@ -120,12 +96,15 @@ def run_evals(cfg: RootConfig, run_ablations: bool = False, config_path: str | N
         rprint(
             f"[cyan]Local judge completed[/cyan]: pass_rate={local_summary.get('pass_rate'):.3f}"
         )
-        # Optionally run OpenAI Evals
-        if getattr(cfg.evals.openai_evals, "enabled", True):
-            link = run_openai_evals(cfg, summary.dataset_path)
-            link_url = link.get("portal_url") or link.get("report_url", "")
-            link_path = _write_openai_report_link(cfg.project, link_url)
-            rprint(f"[cyan]OpenAI Evals link[/cyan]: {link_url} (saved at {link_path})")
-        return
+        dataset_path = summary.dataset_path
     else:
         raise SystemExit(f"Unknown evals.mode: {mode}")
+
+    if cfg.evals.openai_evals.enabled:
+        link = run_openai_evals(cfg, dataset_path)
+        if link.get("skipped"):
+            rprint(f"[yellow]Skipped hosted evaluation.[/yellow] {link['reason']}")
+            return
+        link_url = link.get("portal_url") or link.get("report_url", "")
+        link_path = _write_openai_report_link(cfg.project, link_url)
+        rprint(f"[cyan]OpenAI Evals link[/cyan]: {link_url} (saved at {link_path})")

@@ -8,6 +8,7 @@ from rich import print as rprint
 
 from cli.config import RootConfig
 from cli.env_utils import build_openai_client
+from openai import OpenAI
 from models.synthesis import synthesize_openai_file_search, chat_with_tools
 from prompts.loader import load_prompt
 from retrieval.citations import extract_spans
@@ -210,7 +211,8 @@ with _TOOL_SPEC_PATH.open("r", encoding="utf-8") as _tool_file:
 
 
 def answer_query(
-    store, cfg: RootConfig, query: str, history: Optional[List[Dict[str, str]]] = None
+    store, cfg: RootConfig, query: str, history: Optional[List[Dict[str, str]]] = None,
+    *, client: OpenAI | None = None,
 ) -> Dict[str, Any]:
     rprint("[bold]Chat[/bold]: starting pipeline")
     if cfg.vector_store.backend == "openai_file_search":
@@ -219,13 +221,13 @@ def answer_query(
             f"[cyan]Using OpenAI File Search[/cyan] vector_store_id={vs_id} model={cfg.synthesis.model}"
         )
         out = synthesize_openai_file_search(
-            cfg, query, vector_store_id=vs_id, history=history
+            cfg, query, vector_store_id=vs_id, history=history, client=client
         )
         rprint("[green]Synthesis complete[/green]")
         return out
 
     # custom backend: provide a retrieval tool the model can call
-    client = build_openai_client(cfg)
+    client = client or build_openai_client(cfg)
     rprint("[cyan]Preparing retrieval tool...[/cyan]")
 
     last_chunks: List[Dict[str, Any]] = []
@@ -256,6 +258,7 @@ def answer_query(
         )
     output = chat_with_tools(
         cfg=cfg,
+        client=client,
         user_query=query,
         history=history,
         tools=RETRIEVE_TOOL_SPEC,

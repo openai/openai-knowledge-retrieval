@@ -4,9 +4,10 @@ import re
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional
 
+from openai import APIError, OpenAI
 from pydantic import BaseModel
 
-from cli.config import RootConfig
+from cli.config import MIGRATION_GUIDE, RootConfig
 from cli.env_utils import build_openai_client
 
 
@@ -70,27 +71,16 @@ class GraderResult:
     }
 
 
-def run_config_graders(cfg: RootConfig, *, item: Dict[str, Any], answer_text: str) -> List[GraderResult]:
+def run_config_graders(
+  cfg: RootConfig, *, item: Dict[str, Any], answer_text: str, client: OpenAI | None = None,
+  fail_on_api_error: bool = True,
+) -> List[GraderResult]:
   """Execute graders configured under cfg.evals.openai_evals.graders."""
   graders_cfg = getattr(cfg.evals.openai_evals, "graders", None) or []
   if not graders_cfg:
     return []
 
-  try:
-    client = build_openai_client(cfg)
-  except Exception as exc:  # pragma: no cover - environmental failure
-    return [
-      GraderResult(
-        name=str(gr_cfg.get("name", "grader")),
-        score=None,
-        passed=False,
-        threshold=gr_cfg.get("pass_threshold"),
-        score_range=gr_cfg.get("range"),
-        raw_text=None,
-        error=f"Failed to create client: {exc}",
-      )
-      for gr_cfg in graders_cfg
-    ]
+  client = client or build_openai_client(cfg)
 
   scope = {
     "item": item,
@@ -101,9 +91,9 @@ def run_config_graders(cfg: RootConfig, *, item: Dict[str, Any], answer_text: st
   }
 
   results: List[GraderResult] = []
-  for gr_cfg in graders_cfg:
+  for index, gr_cfg in enumerate(graders_cfg):
     name = str(gr_cfg.get("name", "grader"))
-    model = gr_cfg.get("model")
+    model = cfg.evals.grader_model(index)
     messages = gr_cfg.get("input", [])
     rendered_messages = _render_template(messages, scope)
     try:
@@ -142,7 +132,12 @@ def run_config_graders(cfg: RootConfig, *, item: Dict[str, Any], answer_text: st
           error=None if score_value is not None else "Missing numeric result",
         )
       )
-    except Exception as exc:  # pragma: no cover - API/runtime failure
+    except Exception as exc:
+      if fail_on_api_error and isinstance(exc, APIError):
+        raise
+      error = f"Could not score this row ({type(exc).__name__})."
+      if isinstance(exc, APIError) and exc.code == "model_not_found":
+        error = f"Check access to {model} or choose a replacement. {MIGRATION_GUIDE}"
       results.append(
         GraderResult(
           name=name,
@@ -151,7 +146,7 @@ def run_config_graders(cfg: RootConfig, *, item: Dict[str, Any], answer_text: st
           threshold=gr_cfg.get("pass_threshold"),
           score_range=gr_cfg.get("range"),
           raw_text=None,
-          error=str(exc),
+          error=error,
         )
       )
   return results
