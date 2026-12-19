@@ -5,6 +5,8 @@ from pathlib import Path
 from typing import Any, Dict
 from datetime import datetime, timezone
 
+from cli.config import MIGRATION_GUIDE
+
 
 def write_html_report(summary: Dict[str, Any], out_path: str | Path) -> None:
     p = Path(out_path)
@@ -40,10 +42,13 @@ def write_html_report(summary: Dict[str, Any], out_path: str | Path) -> None:
                     threshold = g.get("threshold")
                     threshold_txt = f" (threshold {threshold})" if threshold is not None else ""
                     score_txt = f"{score:.2f}" if isinstance(score, (int, float)) else str(score or "—")
+                    error = escape(g.get("error") or "").replace(
+                        MIGRATION_GUIDE, f'<a href="{MIGRATION_GUIDE}">Migration guide</a>'
+                    )
                     body.append(
                         "<li>"
                         f"<b>{escape(str(g.get('name','grader')))}:</b> {escape(score_txt)} "
-                        f"{escape(verdict)}{escape(threshold_txt)}"
+                        f"{escape(verdict)}{escape(threshold_txt)} {error}"
                         + (f"<details><summary>raw</summary><pre>{escape(raw[:2000])}</pre></details>" if raw else "")
                         + "</li>"
                     )

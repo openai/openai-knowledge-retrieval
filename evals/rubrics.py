@@ -36,7 +36,6 @@ def default_openai_evals_graders() -> List[Dict[str, Any]]:
         {
             "type": "score_model",
             "name": "Groundedness",
-            "model": "gpt-5-mini",
             "input": [
                 {"role": "system", "content": OPENAI_GROUNDEDNESS_SYSTEM_PROMPT},
                 {"role": "user", "content": OPENAI_GROUNDEDNESS_USER_PROMPT},
@@ -47,7 +46,6 @@ def default_openai_evals_graders() -> List[Dict[str, Any]]:
         {
             "type": "score_model",
             "name": "Answer Relevance",
-            "model": "gpt-5-mini",
             "input": [
                 {"role": "system", "content": OPENAI_RELEVANCE_SYSTEM_PROMPT},
                 {"role": "user", "content": OPENAI_RELEVANCE_USER_PROMPT},

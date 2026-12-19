@@ -11,7 +11,7 @@ from evals.datasets.schema import load_and_validate_jsonl
 from evals.metrics.qa import em_f1
 from evals.reporters import write_markdown_report
 from evals.reporters.html import write_html_report
-from evals.runners.local_judge import run_local_judge
+from evals.runners.local_judge import run_local_judge, validate_eval_models
 from evals.runners.openai_evals import run_openai_evals
 from retrieval.pipeline import answer_query
 from stores.base import make_store_from_config
@@ -78,26 +78,12 @@ def run_evals(cfg: RootConfig, run_ablations: bool = False, config_path: str | N
         write_html_report(local_summary, html_path)
         rprint(f"[cyan]Wrote reports[/cyan]: {md_path} and {html_path}")
 
-        #   2) OpenAI Evals (optional)
-        if getattr(cfg.evals.openai_evals, "enabled", True):
-            # OpenAI Evals
-            link = run_openai_evals(cfg, cfg.evals.dataset_path)
-            if link.get("skipped"):
-                rprint(
-                    "[yellow]Skipped OpenAI Evals mirror[/yellow]: "
-                    "backend does not expose an OpenAI vector store."
-                )
-            else:
-                link_url = link.get("portal_url") or link.get("report_url", "")
-                link_path = _write_openai_report_link(cfg.project, link_url)
-                rprint(
-                    f"[cyan]OpenAI Evals link[/cyan]: {link_url} (saved at {link_path})"
-                )
-            return
+        dataset_path = cfg.evals.dataset_path
 
     elif mode == "auto":
         from evals.generator.auto_pipeline import auto_generate_dataset
 
+        validate_eval_models(cfg)
         rprint("[cyan]Starting auto-generation pipeline...[/cyan]")
         summary, rows = auto_generate_dataset(cfg)
         # Guard: if no rows were generated, stop with actionable guidance instead of failing later
@@ -120,12 +106,15 @@ def run_evals(cfg: RootConfig, run_ablations: bool = False, config_path: str | N
         rprint(
             f"[cyan]Local judge completed[/cyan]: pass_rate={local_summary.get('pass_rate'):.3f}"
         )
-        # Optionally run OpenAI Evals
-        if getattr(cfg.evals.openai_evals, "enabled", True):
-            link = run_openai_evals(cfg, summary.dataset_path)
-            link_url = link.get("portal_url") or link.get("report_url", "")
-            link_path = _write_openai_report_link(cfg.project, link_url)
-            rprint(f"[cyan]OpenAI Evals link[/cyan]: {link_url} (saved at {link_path})")
-        return
+        dataset_path = summary.dataset_path
     else:
         raise SystemExit(f"Unknown evals.mode: {mode}")
+
+    if cfg.evals.openai_evals.enabled:
+        link = run_openai_evals(cfg, dataset_path)
+        if link.get("skipped"):
+            rprint(f"[yellow]Skipped hosted evaluation.[/yellow] {link['reason']}")
+            return
+        link_url = link.get("portal_url") or link.get("report_url", "")
+        link_path = _write_openai_report_link(cfg.project, link_url)
+        rprint(f"[cyan]OpenAI Evals link[/cyan]: {link_url} (saved at {link_path})")

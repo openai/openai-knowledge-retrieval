@@ -23,12 +23,12 @@ vector_store:
       score_threshold: 0.2
 
 synthesis:
-  model: "gpt-5"
+  model: "" # Choose a Responses model for chat and question generation
 
 evals:
   mode: "auto"
   judge:
-    model: "gpt-5-mini"
+    model: "" # Choose a model for the local graders
     style: "single"  # "single" | "pairwise"
     rubric: "qa_grounded"
     structured_outputs: true
@@ -36,12 +36,11 @@ evals:
     pass_rate: 0.75
     grounding_min: 0.8
   openai_evals:
-    enabled: true
+    enabled: false # Local grading still uses the rubrics below
     name_prefix: "RAG QA"
     graders:
       - type: score_model
         name: Groundedness
-        model: gpt-5-mini
         input:
           - role: system
             content: |
@@ -59,7 +58,6 @@ evals:
         pass_threshold: 4.3
       - type: score_model
         name: Answer Relevance
-        model: gpt-5-mini
         input:
           - role: system
             content: |
@@ -78,6 +76,7 @@ evals:
     top_k: 8
     compute: ["hit@k","recall@k","MRR","context_precision","support_coverage"]
   auto:
+    quality_regen_effort: "low"
     items_target: 150
     mix: {easy: 0.5, medium: 0.35, hard: 0.15}
     per_tag_cap: 30

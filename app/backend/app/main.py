@@ -44,11 +44,8 @@ try:
 except Exception:
     pass
 
-from cli.config import load_config
-from retrieval.citations import extract_spans
-
 from .assistant_agent import (  # noqa: E402
-    assistant_agent,
+    build_agent,
     clear_last_retrieved_chunks,
     get_last_retrieved_chunks,
     reset_current_thread,
@@ -132,7 +129,7 @@ def _is_tool_completion_item(item: Any) -> bool:
 
 
 class KnowledgeAssistantServer(ChatKitServer[dict[str, Any]]):
-    def __init__(self, agent: Agent[AgentContext]) -> None:
+    def __init__(self, agent: Agent[AgentContext] | None = None) -> None:
         self.store = MemoryStore()
         super().__init__(self.store)
         self.assistant = agent
@@ -150,6 +147,8 @@ class KnowledgeAssistantServer(ChatKitServer[dict[str, Any]]):
             str((PROJECT_ROOT / path).resolve()) if not os.path.isabs(path) else path
         )
         if resolved not in self._cfg_cache:
+            from cli.config import load_config
+
             self._cfg_cache[resolved] = load_config(resolved)
         return self._cfg_cache[resolved]
 
@@ -321,6 +320,8 @@ class KnowledgeAssistantServer(ChatKitServer[dict[str, Any]]):
             request_context=context,
         )
         cfg = self._load_cfg(self._cfg_path)
+        if self.assistant is None:
+            self.assistant = build_agent(cfg)
         token = set_current_thread(thread.id)
         try:
             result = Runner.run_streamed(
@@ -477,6 +478,8 @@ class KnowledgeAssistantServer(ChatKitServer[dict[str, Any]]):
         if not answer_text:
             return ([], [])
 
+        from retrieval.citations import extract_spans
+
         spans = extract_spans(
             answer_text,
             chunks,
@@ -590,7 +593,7 @@ class KnowledgeAssistantServer(ChatKitServer[dict[str, Any]]):
         )
 
 
-knowledge_server = KnowledgeAssistantServer(agent=assistant_agent)
+knowledge_server = KnowledgeAssistantServer()
 
 app = FastAPI(title="ChatKit Knowledge Retrieval API")
 

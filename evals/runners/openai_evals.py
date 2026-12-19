@@ -103,6 +103,9 @@ def ensure_eval_and_run(
         client = build_openai_client(cfg)
         # Placeholder shape; actual Evals API may differ
         graders = [dict(g) for g in cfg.evals.openai_evals.graders]
+        for index, grader in enumerate(graders):
+            if grader.get("type") == "score_model" and "model" not in grader:
+                grader["model"] = cfg.evals.grader_model(index)
         eval_payload: Dict[str, Any] = {
             "name": name,
             "data_source_config": item_schema,
@@ -217,6 +220,20 @@ def run_openai_evals(cfg: RootConfig, dataset_path: str | Path) -> Dict[str, Any
         return {
             "skipped": True,
             "reason": "OpenAI evals require an OpenAI vector store backend.",
+        }
+
+    # Existing templates opted in to a hosted run with a fixed, retired ID.
+    # Leave compatible custom endpoints alone.
+    with build_openai_client(cfg) as client:
+        host = client.base_url.host
+    if host == "api.openai.com" or host.endswith(".api.openai.com"):
+        return {
+            "skipped": True,
+            "reason": (
+                "The public Evals API and its o3-mini run are retired. "
+                "Keep the local report or migrate to Promptfoo. "
+                "https://developers.openai.com/api/docs/deprecations#2026-06-03-evals-platform"
+            ),
         }
 
     rows = prepare_dataset(dataset_path)

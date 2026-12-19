@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import math
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List
 
 from prompts.loader import load_prompt
 from pydantic import BaseModel
 from typing import Literal
-from cli.config import RerankConfig
+from cli.config import RerankConfig, require_model
+from models.batch import run_model_batch
 
 try:
     from rich import print as rprint
@@ -60,7 +60,7 @@ def _softmax_score(yes_lp: float, no_lp: float) -> float:
 def _evaluate_candidate(
     client: Any,
     *,
-    model: str,
+    config: RerankConfig,
     developer_prompt: str,
     query: str,
     passage: str,
@@ -73,7 +73,9 @@ def _evaluate_candidate(
         },
     ]
     response = client.responses.parse(
-        model=model,
+        model=require_model(config.model, "query.rerank.model"),
+        # Older configs omitted reasoning on this request. Only opt in to none.
+        **({"reasoning": {"effort": "none"}} if config.reasoning_effort == "none" else {}),
         input=messages,
         text_format=RelevanceLabel,
         include=["message.output_text.logprobs"],
@@ -108,24 +110,21 @@ def rerank_with_cross_encoder(
     prompt = load_prompt(config.prompt_path)
     limit = min(len(hits), config.max_candidates)
 
-    def _worker(idx: int) -> Dict[str, Any]:
-        return _evaluate_candidate(
+    def _worker(idx: int) -> tuple[int, Dict[str, Any]]:
+        data = _evaluate_candidate(
             client=client,
-            model=config.model,
+            config=config,
             developer_prompt=prompt,
             query=query,
             passage=hits[idx]["text"],
         )
+        return idx, data
 
-    with ThreadPoolExecutor(max_workers=min(8, max(1, limit))) as executor:
-        future_map = {executor.submit(_worker, idx): idx for idx in range(limit)}
-        for future in as_completed(future_map):
-            idx = future_map[future]
-            data = future.result()
-            hits[idx]["rerank_score"] = data["rerank_score"]
-            hits[idx]["rerank_label"] = data["label"]
-            hits[idx]["rerank_logprob_yes"] = data["logprob_yes"]
-            hits[idx]["rerank_logprob_no"] = data["logprob_no"]
+    for idx, data in run_model_batch(_worker, limit, workers=8):
+        hits[idx]["rerank_score"] = data["rerank_score"]
+        hits[idx]["rerank_label"] = data["label"]
+        hits[idx]["rerank_logprob_yes"] = data["logprob_yes"]
+        hits[idx]["rerank_logprob_no"] = data["logprob_no"]
 
     for entry in hits:
         entry.setdefault("rerank_score", entry.get("similarity_score", 0.0))
