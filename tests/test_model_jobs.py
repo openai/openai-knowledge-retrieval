@@ -1,19 +1,23 @@
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
 import pytest
 from openai import APIStatusError
 
-from cli.config import load_config
+from cli.config import RootConfig, load_config
 from evals.generator import auto_pipeline
 from evals.harness import run_evals
 from evals.runners.local_judge import run_local_judge
 from evals.runners.openai_evals import run_openai_evals
 
 
+Job = tuple[RootConfig, list[dict[str, str]]]
+
+
 @pytest.fixture
-def job(monkeypatch, tmp_path):
+def job(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Job:
     cfg = load_config("configs/default.openai.yaml")
     cfg.vector_store.openai_file_search.ranking_options = None
     cfg.synthesis.model = "answer"
@@ -37,11 +41,13 @@ def job(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("status", [400, 403, 404])
 @pytest.mark.parametrize("role", ["answer", "judge", "generate", "regenerate"])
-def test_first_rejection_stops_the_batch(monkeypatch, job, role, status):
+def test_first_rejection_stops_the_batch(
+    monkeypatch: pytest.MonkeyPatch, job: Job, role: str, status: int
+) -> None:
     cfg, rows = job
     calls = []
 
-    def deny(_, request, **kwargs):
+    def deny(_: httpx.Client, request: httpx.Request, **kwargs: object) -> httpx.Response:
         calls.append((request.url.path, json.loads(request.content)["model"]))
         return httpx.Response(
             status, request=request, json={"error": {"message": "Rejected", "param": "model"}}
@@ -67,7 +73,9 @@ def test_first_rejection_stops_the_batch(monkeypatch, job, role, status):
 
 
 @pytest.mark.parametrize("ranked", [False, True])
-def test_evaluation_keeps_first_result_and_credentials_for_all_rows(monkeypatch, job, ranked):
+def test_evaluation_keeps_first_result_and_credentials_for_all_rows(
+    monkeypatch: pytest.MonkeyPatch, job: Job, tmp_path: Path, ranked: bool
+) -> None:
     cfg, rows = job
     cfg.evals.openai_evals.graders[0]["model"] = "override"
     if ranked:
@@ -76,29 +84,37 @@ def test_evaluation_keeps_first_result_and_credentials_for_all_rows(monkeypatch,
         ).vector_store.openai_file_search.ranking_options
     calls = []
 
-    def respond(_, request, **kwargs):
+    def respond(_: httpx.Client, request: httpx.Request, **kwargs: object) -> httpx.Response:
         if request.url.path.endswith("/search"):
             return httpx.Response(200, request=request, json={"data": []})
         body = json.loads(request.content)
         calls.append((body["model"], request.headers["openai-project"]))
+        if request.headers["openai-project"] != "project-test":
+            return httpx.Response(404, request=request, json={"error": {"code": "model_not_found"}})
         assert request.headers["openai-organization"] == "org-test"
         assert request.headers["authorization"] == "Bearer offline"
         monkeypatch.setenv("OPENAI_PROJECT_ID", "other-project")
-        text = body["input"][-1]["content"] if body["model"] == "answer" else '{"result":"5"}'
+        text = body["input"][-1]["content"][1:] if body["model"] == "answer" else '{"result":"5"}'
         block = {"type": "output_text", "text": text, "annotations": []}
         output = {"type": "message", "role": "assistant", "content": [block]}
         return httpx.Response(200, request=request, json={"output": [output]})
 
     monkeypatch.setattr(httpx.Client, "send", respond)
-    summary = run_local_judge(cfg, cfg.evals.dataset_path)
+    cfg.evals.mode = "user"
+    monkeypatch.chdir(tmp_path)
+    run_evals(cfg)
     models = ["answer", "override", "judge"]
     assert [model for model, _ in calls[:3]] == models
     assert sorted(model for model, _ in calls) == sorted(models * len(rows))
     assert {project for _, project in calls} == {"project-test"}
-    assert sorted(row["answer"] for row in summary["rows"]) == [r["question"] for r in rows]
+    reports = tmp_path / "evals" / "reports"
+    assert "EM: 1.000" in next(reports.glob("report_*.md")).read_text()
+    assert all(r["question"] in (reports / "local_summary.html").read_text() for r in rows)
 
 
-def test_missing_judge_stops_auto_eval_before_generation(monkeypatch, job):
+def test_missing_judge_stops_auto_eval_before_generation(
+    monkeypatch: pytest.MonkeyPatch, job: Job
+) -> None:
     cfg, _ = job
     cfg.evals.judge.model = ""
     monkeypatch.setattr(auto_pipeline, "auto_generate_dataset", lambda _: pytest.fail())
@@ -107,15 +123,15 @@ def test_missing_judge_stops_auto_eval_before_generation(monkeypatch, job):
 
 
 def test_old_config_cannot_start_a_hosted_run_on_the_retired_public_model(
-    monkeypatch, job, tmp_path
-):
+    monkeypatch: pytest.MonkeyPatch, job: Job, tmp_path: Path
+) -> None:
     cfg, _ = job
     cfg.evals.openai_evals.enabled = True
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     requests = []
 
-    def respond(_, request, **kwargs):
+    def respond(_: httpx.Client, request: httpx.Request, **kwargs: object) -> httpx.Response:
         requests.append(request.url.path)
         if request.url.path == "/v1/evals":
             return httpx.Response(200, request=request, json={"id": "eval-test"})
@@ -135,14 +151,16 @@ def test_old_config_cannot_start_a_hosted_run_on_the_retired_public_model(
         ({"model": "named"}, "named"),
     ],
 )
-def test_only_omitted_judge_inherits_legacy_value(judge, expected):
+def test_only_omitted_judge_inherits_legacy_value(judge: dict[str, str], expected: str) -> None:
     from cli.config import EvalsConfig
 
     cfg = EvalsConfig(judge=judge, judge_model="legacy", openai_evals={"graders": []})
     assert cfg.judge.model == expected
 
 
-def test_regeneration_keeps_legacy_effort_and_other_rows(monkeypatch, job):
+def test_regeneration_keeps_legacy_effort_and_other_rows(
+    monkeypatch: pytest.MonkeyPatch, job: Job
+) -> None:
     from cli.config import AutoEvalsConfig
 
     cfg, rows = job
@@ -150,7 +168,7 @@ def test_regeneration_keeps_legacy_effort_and_other_rows(monkeypatch, job):
     cfg.synthesis.reasoning_effort = "high"
     efforts = []
 
-    def regenerate(_, request, **kwargs):
+    def regenerate(_: httpx.Client, request: httpx.Request, **kwargs: object) -> httpx.Response:
         body = json.loads(request.content)
         efforts.append(body["reasoning"]["effort"])
         if "'span': '1'" in body["input"][-1]["content"]:
@@ -165,13 +183,15 @@ def test_regeneration_keeps_legacy_effort_and_other_rows(monkeypatch, job):
     assert efforts == ["minimal"] * len(rows)
 
 
-def test_second_grader_rejection_also_stops_before_workers(monkeypatch, job):
+def test_second_grader_rejection_also_stops_before_workers(
+    monkeypatch: pytest.MonkeyPatch, job: Job
+) -> None:
     cfg, _ = job
     cfg.evals.openai_evals.graders[1]["model"] = "other-judge"
     calls = []
     monkeypatch.setattr("evals.runners.local_judge.answer_query", lambda **_: {"answer_text": "A"})
 
-    def grade(_, request, **kwargs):
+    def grade(_: httpx.Client, request: httpx.Request, **kwargs: object) -> httpx.Response:
         model = json.loads(request.content)["model"]
         calls.append(model)
         if model == "other-judge":
@@ -185,7 +205,9 @@ def test_second_grader_rejection_also_stops_before_workers(monkeypatch, job):
 
 
 @pytest.mark.parametrize("effort", ["none", "minimal"])
-def test_reranking_checks_logprobs_and_keeps_each_result(monkeypatch, job, effort):
+def test_reranking_checks_logprobs_and_keeps_each_result(
+    monkeypatch: pytest.MonkeyPatch, job: Job, effort: str
+) -> None:
     from cli.env_utils import build_openai_client
     from retrieval.reranker import rerank_with_cross_encoder
 
@@ -197,7 +219,7 @@ def test_reranking_checks_logprobs_and_keeps_each_result(monkeypatch, job, effor
     scores = []
     hits = [{"text": str(i), "similarity_score": 1.0} for i in range(3)]
 
-    def rank(_, request, **kwargs):
+    def rank(_: httpx.Client, request: httpx.Request, **kwargs: object) -> httpx.Response:
         body = json.loads(request.content)
         assert body["model"] == "ranker"
         assert body.get("reasoning") == ({"effort": "none"} if effort == "none" else None)
@@ -228,8 +250,8 @@ def test_reranking_checks_logprobs_and_keeps_each_result(monkeypatch, job, effor
     "status, code", [(400, "context_length_exceeded"), (404, "model_not_found")]
 )
 def test_late_error_keeps_other_rows_without_counting_partial_grades(
-    monkeypatch, job, tmp_path, status, code
-):
+    monkeypatch: pytest.MonkeyPatch, job: Job, tmp_path: Path, status: int, code: str
+) -> None:
     from evals.reporters.html import write_html_report
 
     cfg, _ = job
@@ -238,7 +260,7 @@ def test_late_error_keeps_other_rows_without_counting_partial_grades(
         "evals.runners.local_judge.answer_query", lambda query, **_: {"answer_text": query}
     )
 
-    def grade(_, request, **kwargs):
+    def grade(_: httpx.Client, request: httpx.Request, **kwargs: object) -> httpx.Response:
         model = json.loads(request.content)["model"]
         if b"Q1" in request.content and model == "other":
             return httpx.Response(
