@@ -35,14 +35,14 @@ def _heuristic_judge(
 
 
 def _llm_judge(
-    cfg: RootConfig, model_answer: str, correct_answer: str, citation_text: str
+    cfg: RootConfig, model_answer: str, correct_answer: str, citation_text: str, *, question: str
 ) -> JudgeDecision:
     from cli.env_utils import build_openai_client
 
     client = build_openai_client(cfg)
     prompt = SINGLE_RUBRIC_QA_GROUNDED
     payload = {
-        "question": "",
+        "question": question,
         "model_answer": model_answer,
         "correct_answer": correct_answer,
         "citation_text": citation_text,
@@ -127,7 +127,7 @@ def run_local_judge(cfg: RootConfig, dataset_path: str | Path, config_path: str 
         grader_payload = {}
         if cfg.evals.judge.model and not cfg.evals.openai_evals.graders:
             decision = _llm_judge(
-                cfg, answer_text, ex.item.correct_answer, ex.item.citation_text
+                cfg, answer_text, ex.item.correct_answer, ex.item.citation_text, question=q
             )
         enriched_decision, graders = _apply_config_graders(
             cfg=cfg,
